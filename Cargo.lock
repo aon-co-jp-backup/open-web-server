@@ -3169,7 +3169,7 @@ dependencies = [
 [[package]]
 name = "rsa"
 version = "0.10.0-rc.18"
-source = "git+https://github.com/aon-co-jp/rsa-rs?tag=v0.1.0#1a2be1ad902055d3321c26a1a9acd6df00485219"
+source = "git+https://github.com/aon-co-jp/rsa-rs?tag=v0.1.1#892d989105f76d0f0ac698d5c92c75ed69454c57"
 dependencies = [
  "const-oid",
  "crypto-bigint",
@@ -3187,7 +3187,7 @@ dependencies = [
 [[package]]
 name = "rsa-rs-core"
 version = "0.1.0"
-source = "git+https://github.com/aon-co-jp/rsa-rs?tag=v0.1.0#1a2be1ad902055d3321c26a1a9acd6df00485219"
+source = "git+https://github.com/aon-co-jp/rsa-rs?tag=v0.1.1#892d989105f76d0f0ac698d5c92c75ed69454c57"
 dependencies = [
  "crypto-bigint",
  "crypto-primes",
@@ -5220,4 +5220,4 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[patch.unused]]
 name = "rsa"
 version = "0.9.10"
-source = "git+https://github.com/aon-co-jp/rsa-rs?tag=v0.1.0#1a2be1ad902055d3321c26a1a9acd6df00485219"
+source = "git+https://github.com/aon-co-jp/rsa-rs?tag=v0.1.1#892d989105f76d0f0ac698d5c92c75ed69454c57"
