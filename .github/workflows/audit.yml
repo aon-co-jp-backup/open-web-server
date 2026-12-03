@@ -1,0 +1,24 @@
+name: audit
+# 依存の脆弱性(RustSec)を毎日と、依存を変えた push で調べる。 / RustSec check daily and on dependency changes.
+on:
+  push:
+    paths: ['**/Cargo.toml', '**/Cargo.lock', '.github/workflows/audit.yml']
+  schedule:
+    - cron: '30 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --locked
+      - run: |
+          rc=0
+          locks=$(git ls-files 'Cargo.lock' '*/Cargo.lock')
+          [ -n "$locks" ] || { echo "Cargo.lock がありません / no committed Cargo.lock"; exit 1; }
+          for f in $locks; do echo "== $f"; cargo audit -f "$f" || rc=1; done
+          exit $rc
