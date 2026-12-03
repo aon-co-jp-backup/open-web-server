@@ -81,7 +81,7 @@ pub struct SecureChannel {
 
 impl SecureChannel {
     pub fn new(key: &[u8; 32]) -> Self {
-        let key = Key::from_slice(key);
+        let key = <&Key>::from(key);
         Self {
             cipher: ChaCha20Poly1305::new(key),
             next_seq: 0,
@@ -98,7 +98,7 @@ impl SecureChannel {
 
         let mut nonce_bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = <&Nonce>::from(&nonce_bytes);
 
         let mut aad = Vec::with_capacity(16);
         aad.extend_from_slice(&seq.to_be_bytes());
@@ -135,7 +135,7 @@ impl SecureChannel {
 
         let seq = u64::from_be_bytes(seq_bytes.try_into().unwrap());
         let timestamp = u64::from_be_bytes(ts_bytes.try_into().unwrap());
-        let nonce = Nonce::from_slice(nonce_bytes);
+        let nonce = <&Nonce>::try_from(nonce_bytes)?;
 
         let mut aad = Vec::with_capacity(16);
         aad.extend_from_slice(seq_bytes);
@@ -191,12 +191,12 @@ mod tests {
     fn stale_timestamp_is_rejected() {
         let key = [9u8; 32];
         let mut rx = SecureChannel::new(&key);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+        let cipher = ChaCha20Poly1305::new(<&Key>::from(&key));
 
         let seq: u64 = 0;
         let stale_timestamp: u64 = 0; // 1970年、明らかに許容窓外
         let nonce_bytes = [1u8; 12];
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = <&Nonce>::from(&nonce_bytes);
 
         let mut aad = Vec::new();
         aad.extend_from_slice(&seq.to_be_bytes());

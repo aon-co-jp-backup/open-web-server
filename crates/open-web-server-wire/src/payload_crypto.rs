@@ -17,7 +17,7 @@ pub struct PayloadCipher {
 
 impl PayloadCipher {
     pub fn new(key: &[u8; 32]) -> Self {
-        let key = Key::from_slice(key);
+        let key = <&Key>::from(key);
         Self {
             cipher: ChaCha20Poly1305::new(key),
         }
@@ -33,7 +33,7 @@ impl PayloadCipher {
     pub fn encrypt(&self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
         let mut nonce_bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = <&Nonce>::from(&nonce_bytes);
 
         let ciphertext = self
             .cipher
@@ -52,7 +52,7 @@ impl PayloadCipher {
             anyhow::bail!("payload too short to contain nonce");
         }
         let (nonce_bytes, ciphertext) = data.split_at(12);
-        let nonce = Nonce::from_slice(nonce_bytes);
+        let nonce = <&Nonce>::try_from(nonce_bytes)?;
 
         self.cipher
             .decrypt(nonce, ciphertext)
