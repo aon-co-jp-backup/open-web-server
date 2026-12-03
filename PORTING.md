@@ -1215,3 +1215,17 @@ The real-process E2E (start, forward, 503 limit, crash recovery) is done. Detail
 ## 2026-11-27 open_runo.admin の .v1 即削除: 本番反映・実測済み / `open_runo.admin` `.v1` removed: deployed and measured
 **日本語**: RPoem `408145f`(別セッション)に合わせ、open-web-server の Ledger の `DbMutate` 呼び出しを版なし `open_runo.admin.Admin` へ変更(`aa561d3`、試験20件成功)。2026-11-27 15:34 に RPoem ゲートウェイと open-web-server(本番機能セット `admin-2fa,domain-watchdog,fastcgi-client,ddns,sftp`、Ubuntu-24.04 でビルド・glibc 検査OK)を同時に入れ替え(旧版 `*.before-v1del-20261126`)。実測: 版なし `DbMutate` は鍵なし 401・正しい鍵で 400(入力検証まで到達)、旧 `.v1` 404、5ドメイン 200、エラーログ0。aruaru-db(`open_runo.aruaru.admin`)は別セッションが 14:53 に反映済みで、版なし 401・旧 `.v1` 404 を確認。open-cosmo は本番で起動していない(紹介ページのみ)。**未了**: Ledger の実書き込み(200+`db_commit_id`)の再確認、aruaru-IME、open-english(aruaru-llm の知識同期URLも同時に)、小規模API。
 **English**: Following RPoem `408145f` (another session), the open-web-server Ledger now calls versionless `open_runo.admin.Admin/DbMutate` (`aa561d3`, 20 tests pass). On 2026-11-27 15:34 the RPoem gateway and open-web-server (production features, built in Ubuntu-24.04, glibc OK) were swapped together (old as `*.before-v1del-20261126`). Measured: versionless `DbMutate` 401 without a key and 400 with the right key (reaches validation), old `.v1` 404, five domains 200, no errors. aruaru-db was deployed by another session at 14:53 (versionless 401, `.v1` 404 verified). open-cosmo is not running in production. **Open**: re-check a real Ledger write (200 + `db_commit_id`), aruaru-IME, open-english (with aruaru-llm's knowledge-sync URL), small APIs.
+
+## 2026-12-03 Windows の backend 確認と非推奨呼び出しの修正 / Windows backends checked, deprecated calls fixed
+
+**日本語**
+- Windows で COBOL の小さな見本を rust-poem・rpoem・rporea で生成し、ビルド・起動・呼び出し200を確認。rust-poem と rpoem は画面200・無い名前404・大きい本文413も確認(rporea は呼び出しと画面のみ)。
+- open-web-server の `open-web-server-wire` にあった非推奨の `from_slice` を置き換え、警告6件が消えた。同クレートの試験24件成功。本番の入れ替えはしていない。
+- 未確認: C・C++・Fortran の Windows 生成(C コンパイラなし)、rust-wasm 画面、RMojo。
+
+**English**
+- On Windows, a small COBOL sample generated with rust-poem, rpoem and rporea builds, starts and answers 200. rust-poem and rpoem also gave page 200, unknown name 404 and oversized body 413 (only the call and page were checked for rporea).
+- Replaced deprecated `from_slice` calls in open-web-server's `open-web-server-wire`; the six warnings are gone and the crate's 24 tests pass. No production swap.
+- Unverified: C, C++ and Fortran generation on Windows (no C compiler), the rust-wasm page, RMojo.
+
+**再開メッセージ / Resume message**: 前の続きです。`F:\runo\PORTING.md` の末尾を読み、rust-wasm 画面の WASM 化、RMojo、Windows の C 系生成を進めてください。 / Continuing: read the end of `F:\runo\PORTING.md`, then work on a real WASM page, RMojo and C-family generation on Windows.
