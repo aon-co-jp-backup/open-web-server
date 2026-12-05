@@ -82,4 +82,5 @@ Filename: "powershell.exe"; \
     WorkingDir: "{app}"; RunOnceId: "UninstallOpenWebServer"; Flags: runhidden waituntilterminated
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}"
+; keep user data and settings: remove the folder only when it is empty
+Type: dirifempty; Name: "{app}"
