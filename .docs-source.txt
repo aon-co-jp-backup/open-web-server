@@ -1,3 +1,3 @@
 source: aon-co-jp/open-web-server
-commit: d70d07d943a6f5a73db06039a588fbaf91240a40
-updated: 2026-12-03T11:58:26Z
+commit: 7ab31b4ffb4804e57710ae414ea4ddaff1901527
+updated: 2026-12-05T05:09:29Z
