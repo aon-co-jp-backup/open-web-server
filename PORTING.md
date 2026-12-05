@@ -1229,3 +1229,9 @@ The real-process E2E (start, forward, 503 limit, crash recovery) is done. Detail
 - Unverified: C, C++ and Fortran generation on Windows (no C compiler), the rust-wasm page, RMojo.
 
 **再開メッセージ / Resume message**: 前の続きです。`F:\runo\PORTING.md` の末尾を読み、rust-wasm 画面の WASM 化、RMojo、Windows の C 系生成を進めてください。 / Continuing: read the end of `F:\runo\PORTING.md`, then work on a real WASM page, RMojo and C-family generation on Windows.
+
+## 2026-12-05 Windows インストーラー / Windows installer
+
+**日本語**: アンインストールは `{app}` フォルダーごと消さず、利用者のデータと設定を残します。(`installer/windows/` の方。実機の試験は未実施)。リリースは zip のままで、`.exe` 化は未対応です。
+
+**English**: Uninstall no longer deletes the whole app folder, so user data and settings are kept. (the script under `installer/windows/`; not tested). Releases are still zip only; `.exe` is not done yet.
