@@ -11,7 +11,7 @@
 //! 旧REST のパスパラメータ(`:host` など)とクエリ(`?host=`, `?path_prefix=`)は、本文のフィールドへ移した
 //! (`host` / `domain` / `base_domain` / `subdomain` / `path_prefix` / `target` / `key` / `commit_id`)。
 //!
-//! **JSON の読み込みは RS-JSON の `parse_secure`(サイズ・深さ・重複キーの上限つき)、書き出しは `rust_json::fast`**。
+//! **JSON の読み込みは RJSON の `parse_secure`(サイズ・深さ・重複キーの上限つき)、書き出しは `rjson::fast`**。
 //! 応答: 成功は常に HTTP 200 + JSON オブジェクト(配列は `{"items":[...]}`、文字だけの応答は `{"message":"..."}` に包む)。
 //! 失敗は Connect の形式 `{"code":"...","message":"..."}`(HTTP ステータスは Connect 仕様の対応表)。
 //!
@@ -88,7 +88,7 @@ fn error_body(code: &str, message: &str) -> Vec<u8> {
         code: &'a str,
         message: &'a str,
     }
-    rust_json::fast::to_vec(&E { code, message }).unwrap_or_else(|_| b"{}".to_vec())
+    rjson::fast::to_vec(&E { code, message }).unwrap_or_else(|_| b"{}".to_vec())
 }
 
 fn err(code: &str, message: &str) -> Response<BoxBody> {
@@ -137,7 +137,7 @@ async fn to_connect(resp: Response<BoxBody>) -> Response<BoxBody> {
     struct M<'a> {
         message: &'a str,
     }
-    reply(StatusCode::OK, rust_json::fast::to_vec(&M { message: text.trim() }).unwrap_or_else(|_| b"{}".to_vec()))
+    reply(StatusCode::OK, rjson::fast::to_vec(&M { message: text.trim() }).unwrap_or_else(|_| b"{}".to_vec()))
 }
 
 /// 旧REST のパスパラメータ・クエリだったフィールド(ほかの本文のフィールドは各ハンドラが読む)。
@@ -154,7 +154,7 @@ struct Params {
     commit_id: Option<String>,
 }
 
-/// 本文を上限つきで読み、RS-JSON の `parse_secure`(深さ・重複キー)で検査する。
+/// 本文を上限つきで読み、RJSON の `parse_secure`(深さ・重複キー)で検査する。
 async fn read_checked(body: Incoming) -> Result<Bytes, Response<BoxBody>> {
     let bytes = match Limited::new(body, MAX_BODY_BYTES).collect().await {
         Ok(c) => c.to_bytes(),
@@ -173,8 +173,8 @@ async fn read_checked(body: Incoming) -> Result<Bytes, Response<BoxBody>> {
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Err(err("invalid_argument", "request body is not valid UTF-8"));
     };
-    let limits = rust_json::Limits { max_bytes: MAX_BODY_BYTES, max_depth: MAX_DEPTH, reject_duplicate_keys: true };
-    match rust_json::parse_secure(text, &limits) {
+    let limits = rjson::Limits { max_bytes: MAX_BODY_BYTES, max_depth: MAX_DEPTH, reject_duplicate_keys: true };
+    match rjson::parse_secure(text, &limits) {
         Ok(v) if v.is_object() => Ok(bytes),
         Ok(_) => Err(err("invalid_argument", "request body must be a JSON object")),
         Err(e) => Err(err("invalid_argument", &format!("invalid JSON body: {e}"))),

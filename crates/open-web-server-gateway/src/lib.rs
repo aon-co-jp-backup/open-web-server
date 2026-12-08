@@ -138,7 +138,7 @@ async fn dispatch_inner(state: Arc<AppState>, req: Request<Incoming>) -> Respons
         }
     }
 
-    // Connect(`POST /<パッケージ>.<Service>/<Method>`、本文は RS-JSON で検査した JSON)。
+    // Connect(`POST /<パッケージ>.<Service>/<Method>`、本文は RJSON で検査した JSON)。
     let req = match connect::handle(state.clone(), req).await {
         Ok(resp) => return resp,
         Err(req) => req,

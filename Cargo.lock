@@ -2283,9 +2283,9 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rjson",
  "russh",
  "russh-sftp",
- "rust-json",
  "serde",
  "serde_json",
  "sha1",
@@ -3127,6 +3127,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rjson"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sonic-rs",
+ "thiserror",
+]
+
+[[package]]
 name = "rkyv"
 version = "0.8.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3310,16 +3320,6 @@ dependencies = [
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
-]
-
-[[package]]
-name = "rust-json"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sonic-rs",
- "thiserror",
 ]
 
 [[package]]
