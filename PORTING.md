@@ -1235,3 +1235,21 @@ The real-process E2E (start, forward, 503 limit, crash recovery) is done. Detail
 **日本語**: アンインストールは `{app}` フォルダーごと消さず、利用者のデータと設定を残します。(`installer/windows/` の方。実機の試験は未実施)。リリースは zip のままで、`.exe` 化は未対応です。
 
 **English**: Uninstall no longer deletes the whole app folder, so user data and settings are kept. (the script under `installer/windows/`; not tested). Releases are still zip only; `.exe` is not done yet.
+
+## 2026-12-11 組み込みSFTPサーバーを russh から rstd-ssh へ / Embedded SFTP server moved from russh to rstd-ssh
+
+**日本語**: `sftp` feature の組み込みSFTPサーバー(`crates/open-web-server-gateway/src/sftp.rs`)を、`russh`+`russh-sftp` から、依存なしの [`rstd-ssh`](https://github.com/aon-co-jp/RStd) のサーバー側(`rstd_ssh::server`)と SFTP v3 サーバー(`rstd_ssh::sftp_server`)へ置き換えた。設定の環境変数(`OPEN_WEB_SERVER_SFTP_*`)と保存済みホスト鍵(openssh-key-v1)はそのまま使える。
+- 接続ごとに OS スレッドで動く(同時32接続まで)。鍵交換は mlkem768x25519-sha256(ポスト量子ハイブリッド)を最優先、curve25519-sha256(strict KEX)も可。
+- 認証: authorized_keys の ssh-ed25519・ssh-rsa(2048 ビット以上、署名は rsa-sha2-256/512)、明示した場合のパスワード(定数時間比較)。exec・シェル・転送は出さない。認証前の認証以外のメッセージは切断(Erlang/OTP CVE-2025-32433 の教訓)。
+- SFTP: ルート配下に閉じ込め(`..` と外を指すシンボリックリンクを拒否)。open/read/write/opendir/readdir/stat/lstat/fstat/setstat/fsetstat/remove/mkdir/rmdir/realpath/rename。readlink/symlink は未対応。
+- 実測: lib の SFTP 試験7件(rstd-ssh クライアントでのループバック往復を含む)と、実バイナリを起動する e2e 試験(公開鍵の許可・拒否、パスワードの正誤、1MB 往復、rename、setstat のサイズと更新日時、ルート外の拒否、再起動後もホスト鍵が同じ)が成功。`cargo tree -e normal` に russh は出ない。
+- 本番(VPS)の入れ替えはしていない(親セッションの指示)。
+- 調査と採否は RStd の PORTING.md「調査記録 2026-12-11 SSH サーバー側」に記録。
+
+**English**: The `sftp` feature's embedded SFTP server (`crates/open-web-server-gateway/src/sftp.rs`) moved from `russh` + `russh-sftp` to the dependency-free [`rstd-ssh`](https://github.com/aon-co-jp/RStd) server side (`rstd_ssh::server`) and SFTP v3 server (`rstd_ssh::sftp_server`). The `OPEN_WEB_SERVER_SFTP_*` settings and the saved host key (openssh-key-v1) keep working.
+- One OS thread per connection (up to 32 at once). Key exchange prefers mlkem768x25519-sha256 (post-quantum hybrid); curve25519-sha256 (strict KEX) also works.
+- Auth: authorized_keys with ssh-ed25519 or ssh-rsa (2048+, rsa-sha2-256/512 signatures), and a password only when opted in (constant-time comparison). No exec, shell or forwarding. Any non-auth message before authentication ends the connection (the Erlang/OTP CVE-2025-32433 lesson).
+- SFTP is confined to the root (`..` and symlinks pointing outside are refused): open/read/write/opendir/readdir/stat/lstat/fstat/setstat/fsetstat/remove/mkdir/rmdir/realpath/rename. readlink/symlink are not supported.
+- Measured: the 7 SFTP lib tests (including a loopback round trip with the rstd-ssh client) and the real-binary e2e test (allowed and refused keys, right and wrong password, 1 MB round trip, rename, setstat size and mtime, escapes refused, host key unchanged after restart) pass. russh no longer appears in `cargo tree -e normal`.
+- Production (VPS) was not swapped (per the parent session's instruction).
+- Research and adopt/reject notes: RStd PORTING.md, "Research log 2026-12-11: SSH server side".
