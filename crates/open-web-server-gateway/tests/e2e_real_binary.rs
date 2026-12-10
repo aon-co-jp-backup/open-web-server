@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, KeyInit, Mac};
-use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
+use rstd_ssh::PrivateKey;
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -324,46 +324,38 @@ fn two_factor_login_end_to_end_over_real_http_and_smtp() {
 
 // ---------------- SFTP ----------------
 
-struct AcceptAny;
-impl russh::client::Handler for AcceptAny {
-    type Error = russh::Error;
-    fn check_server_key(&mut self, _k: &russh::keys::PublicKeyOrCertificate) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
-        async { Ok(true) }
-    }
-}
-
+/// 試験用: 接続先のホスト鍵を記録して受け入れる(同じ鍵かを再起動前後で比べる)。
 struct HostKeyCapture(Arc<Mutex<Option<String>>>);
-impl russh::client::Handler for HostKeyCapture {
-    type Error = russh::Error;
-    fn check_server_key(&mut self, k: &russh::keys::PublicKeyOrCertificate) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
-        *self.0.lock().unwrap() = Some(format!("{k:?}"));
-        async { Ok(true) }
+impl rstd_ssh::client::Handler for HostKeyCapture {
+    fn check_server_key(&mut self, k: &rstd_ssh::PublicKey) -> rstd_ssh::Result<bool> {
+        *self.0.lock().unwrap() = Some(k.to_openssh());
+        Ok(true)
     }
 }
 
-async fn connect(port: u16) -> russh::client::Handle<AcceptAny> {
-    russh::client::connect(Arc::new(russh::client::Config::default()), ("127.0.0.1", port), AcceptAny).await.unwrap()
+fn connect(port: u16) -> rstd_ssh::client::Handle {
+    let cap = Arc::new(Mutex::new(None));
+    rstd_ssh::client::connect(Arc::new(rstd_ssh::client::Config::default()), ("127.0.0.1", port), HostKeyCapture(cap)).unwrap()
 }
 
-async fn host_key_of(port: u16) -> String {
+fn host_key_of(port: u16) -> String {
     let cap = Arc::new(Mutex::new(None));
-    let _h = russh::client::connect(Arc::new(russh::client::Config::default()), ("127.0.0.1", port), HostKeyCapture(cap.clone())).await.unwrap();
+    let _h = rstd_ssh::client::connect(Arc::new(rstd_ssh::client::Config::default()), ("127.0.0.1", port), HostKeyCapture(cap.clone())).unwrap();
     let v = cap.lock().unwrap().clone();
     v.unwrap()
 }
 
-#[tokio::test]
-async fn sftp_end_to_end_against_real_binary() {
+#[test]
+fn sftp_end_to_end_against_real_binary() {
     let dir = std::env::temp_dir().join(format!("ows-e2e-sftp-{}", std::process::id()));
     let root = dir.join("root");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(dir.join("secret-outside.txt"), b"must not be readable").unwrap();
 
-    let mut rng = russh::keys::key::safe_rng();
-    let good = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
-    let bad = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let good = PrivateKey::generate_ed25519();
+    let bad = PrivateKey::generate_ed25519();
     let ak = dir.join("authorized_keys");
-    std::fs::write(&ak, format!("{}\n", good.public_key().to_openssh().unwrap())).unwrap();
+    std::fs::write(&ak, format!("{}\n", good.public_openssh())).unwrap();
 
     let http_port = free_port();
     let sftp_port = free_port();
@@ -382,51 +374,46 @@ async fn sftp_end_to_end_against_real_binary() {
     wait_port(sftp_port);
 
     // 公開鍵: 登録済みは成功、未登録は拒否
-    let mut h = connect(sftp_port).await;
-    let ok = h.authenticate_publickey("u", PrivateKeyWithHashAlg::new(Arc::new(good.clone()), None)).await.unwrap();
-    assert!(matches!(ok, russh::client::AuthResult::Success));
-    let mut h2 = connect(sftp_port).await;
-    let ng = h2.authenticate_publickey("u", PrivateKeyWithHashAlg::new(Arc::new(bad), None)).await.unwrap();
-    assert!(!matches!(ng, russh::client::AuthResult::Success), "unregistered key must be rejected");
+    let mut h = connect(sftp_port);
+    assert!(h.authenticate_publickey("u", &good).unwrap());
+    let mut h2 = connect(sftp_port);
+    assert!(!h2.authenticate_publickey("u", &bad).unwrap(), "unregistered key must be rejected");
 
     // パスワード: 正しい/誤り
-    let mut h3 = connect(sftp_port).await;
-    assert!(!matches!(h3.authenticate_password("u", "wrong").await.unwrap(), russh::client::AuthResult::Success));
-    let mut h4 = connect(sftp_port).await;
-    assert!(matches!(h4.authenticate_password("u", "e2e-pass").await.unwrap(), russh::client::AuthResult::Success));
+    let mut h3 = connect(sftp_port);
+    assert!(!h3.authenticate_password("u", "wrong").unwrap());
+    let mut h4 = connect(sftp_port);
+    assert!(h4.authenticate_password("u", "e2e-pass").unwrap());
 
     // ファイル操作
-    let ch = h.channel_open_session().await.unwrap();
-    ch.request_subsystem(true, "sftp").await.unwrap();
-    let sftp = russh_sftp::client::SftpSession::new(ch.into_stream()).await.unwrap();
-    sftp.create_dir("d").await.unwrap();
+    let mut ch = h.channel_open_session().unwrap();
+    ch.request_subsystem(true, "sftp").unwrap();
+    let mut sftp = rstd_ssh::sftp::SftpSession::new(ch).unwrap();
+    sftp.create_dir("d").unwrap();
     let big: Vec<u8> = (0..1_048_576u32).map(|i| (i % 251) as u8).collect();
-    sftp.write("d/big.bin", &big).await.unwrap();
-    assert_eq!(sftp.read("d/big.bin").await.unwrap(), big);
-    sftp.rename("d/big.bin", "d/big2.bin").await.unwrap();
+    sftp.write("d/big.bin", &big).unwrap();
+    assert_eq!(sftp.read("d/big.bin").unwrap(), big);
+    sftp.rename("d/big.bin", "d/big2.bin").unwrap();
     assert!(root.join("d/big2.bin").exists());
     // setstat: 更新日時とサイズ(切り詰め)が実ファイルへ反映される
-    let mut attrs = sftp.metadata("d/big2.bin").await.unwrap();
-    attrs.mtime = Some(1_700_000_000);
-    attrs.size = Some(10);
-    sftp.set_metadata("d/big2.bin", attrs).await.unwrap();
+    sftp.set_metadata("d/big2.bin", Some(10), None, Some(1_700_000_000)).unwrap();
     let meta = std::fs::metadata(root.join("d/big2.bin")).unwrap();
     assert_eq!(meta.len(), 10, "setstat size must truncate");
     let secs = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     assert_eq!(secs, 1_700_000_000, "setstat mtime must be applied");
     // ルート外への脱出は拒否
-    assert!(sftp.read("../secret-outside.txt").await.is_err(), "traversal must be refused");
-    assert!(sftp.write("../escaped.txt", b"x").await.is_err());
+    assert!(sftp.read("../secret-outside.txt").is_err(), "traversal must be refused");
+    assert!(sftp.write("../escaped.txt", b"x").is_err());
     assert!(!dir.join("escaped.txt").exists());
-    sftp.remove_file("d/big2.bin").await.unwrap();
+    sftp.remove_file("d/big2.bin").unwrap();
     drop(sftp);
 
     // 再起動してもホスト鍵が変わらない
-    let before = host_key_of(sftp_port).await;
+    let before = host_key_of(sftp_port);
     drop(srv);
     let sftp_port2 = free_port();
     let _srv2 = spawn_server(&dir, &mk(free_port(), sftp_port2));
     wait_port(sftp_port2);
-    assert_eq!(before, host_key_of(sftp_port2).await, "SFTP host key must persist across restarts");
+    assert_eq!(before, host_key_of(sftp_port2), "SFTP host key must persist across restarts");
     let _ = std::fs::remove_dir_all(&dir);
 }

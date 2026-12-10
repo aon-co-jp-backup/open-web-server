@@ -3,8 +3,10 @@
 //! 固定IPを持たない自宅サーバー等でも、`open-web-server`プロセス自体が
 //! SFTPサーバー機能を持つことで、外部の`sshd`/`vsftpd`等への依存を増やさず
 //! 「単一バイナリで完結する」という既存の設計思想(`ddns.rs`/`acme.rs`と
-//! 同じ)に合わせる。`russh`(pure-Rust SSHサーバー実装)+ `russh-sftp`
-//! (SFTPサブシステム)を使う。
+//! 同じ)に合わせる。2026-12-11、`russh`+`russh-sftp`から依存なしの同期実装
+//! `rstd-ssh`(aon-co-jp/RStd)のサーバー側(`rstd_ssh::server`)と SFTP v3
+//! サーバー(`rstd_ssh::sftp_server`)へ置き換えた。接続ごとに OS スレッドで動く
+//! (同時接続は`MAX_CONNECTIONS`まで)。鍵交換は mlkem768x25519-sha256 を最優先。
 //!
 //! # 有効化
 //! `OPEN_WEB_SERVER_SFTP_BIND`(例: `0.0.0.0:2222`)を設定した場合のみ起動する
@@ -22,28 +24,22 @@
 //! `static_files.rs`の`canonicalize()` + `starts_with`パターンと同じ方針を
 //! ここでも踏襲する(`resolve_within_root`参照)。
 
-use std::collections::HashMap;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-// **2026-08-25更新**: `russh` 0.45→0.63へアップグレード
-// (RUSTSEC-2026-0153/0154、High 7.5——`russh-cryptovec`の未検査
-// アロケーション/成長処理を修正した安全なバージョンへの追従)。
-// 鍵型は`russh::keys::key::{KeyPair, PublicKey}`から`ssh_key`クレート
-// 由来の`russh::keys::{PrivateKey, PublicKey}`へ変わった
-// (`KeyPair::generate_ed25519()`は`PrivateKey::random(rng,
-// Algorithm::Ed25519)`に相当)。
-use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
-use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Server as _, Session};
-use russh::{Channel, ChannelId};
-use russh_sftp::protocol::{
-    Attrs, Data, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
-};
-use tokio::sync::Mutex;
+use rstd_ssh::server::{self, AuthKey, Subsystem};
+use rstd_ssh::sftp_server::SftpServer;
+use rstd_ssh::PrivateKey;
+
+/// 同時に処理するSSH接続数の上限(超えた接続はすぐ閉じる)。
+const MAX_CONNECTIONS: usize = 32;
 
 /// `authorized_keys`(OpenSSH形式)をパースして、許可された公開鍵の集合を返す。
 /// 各行はコメント込みのフル行(`ssh-ed25519 AAAA... comment`)を許容する。
-pub fn load_authorized_keys(path: &Path) -> anyhow::Result<Vec<PublicKey>> {
+/// 対応する鍵は ssh-ed25519 と ssh-rsa(2048ビット以上、署名は rsa-sha2-256/512)。
+pub fn load_authorized_keys(path: &Path) -> anyhow::Result<Vec<AuthKey>> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read authorized_keys file '{}': {e}", path.display()))?;
     let mut keys = Vec::new();
@@ -52,13 +48,7 @@ pub fn load_authorized_keys(path: &Path) -> anyhow::Result<Vec<PublicKey>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // OpenSSH形式は `<algo> <base64> [comment]`。base64フィールドのみを
-        // `parse_public_key_base64`へ渡す。
-        let Some(base64_field) = line.split_whitespace().nth(1) else {
-            tracing::warn!(lineno = lineno + 1, "skipping malformed authorized_keys line (missing base64 field)");
-            continue;
-        };
-        match russh::keys::parse_public_key_base64(base64_field) {
+        match AuthKey::from_openssh(line) {
             Ok(key) => keys.push(key),
             Err(e) => {
                 tracing::warn!(lineno = lineno + 1, error = %e, "skipping unparsable authorized_keys line");
@@ -112,11 +102,25 @@ pub fn spawn_if_configured() {
         );
     }
 
-    tokio::spawn(async move {
-        if let Err(e) = run(bind_addr, root, authorized_keys, allow_password, password).await {
-            tracing::error!(error = %e, "SFTP server exited with error");
+    let host_key = match load_or_create_host_key(&host_key_path()) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load SFTP host key; SFTP server not started");
+            return;
         }
-    });
+    };
+    let listener = match TcpListener::bind(&bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(error = %e, %bind_addr, "failed to bind SFTP listener");
+            return;
+        }
+    };
+    let app = SftpApp { root, authorized_keys: Arc::new(authorized_keys), allow_password, password: Arc::new(password) };
+    let mut config = server::Config::new(host_key);
+    config.auth_rejection_time = std::time::Duration::from_secs(1);
+    tracing::info!(%bind_addr, root = %app.root.display(), "open-web-server embedded SFTP server listening");
+    std::thread::spawn(move || run(listener, config, app));
 }
 
 /// ホスト鍵の保存先(`OPEN_WEB_SERVER_SFTP_HOST_KEY_FILE`、既定`./sftp_host_key`)。
@@ -127,17 +131,15 @@ fn host_key_path() -> PathBuf {
 
 /// ホスト鍵をファイルから読む。無ければ生成して保存する。
 /// 再起動のたびに鍵が変わると、クライアントに「ホスト鍵が変わった(中間者攻撃の恐れ)」
-/// 警告が毎回出るため、永続化する。
+/// 警告が毎回出るため、永続化する。形式は openssh-key-v1(ssh-ed25519)で、
+/// russh 版が保存した鍵もそのまま読める。
 fn load_or_create_host_key(path: &Path) -> anyhow::Result<PrivateKey> {
     if path.exists() {
         let text = std::fs::read_to_string(path)?;
         return PrivateKey::from_openssh(text.trim()).map_err(|e| anyhow::anyhow!("failed to parse SFTP host key {}: {e}", path.display()));
     }
-    let key = {
-        let mut rng = russh::keys::key::safe_rng();
-        PrivateKey::random(&mut rng, Algorithm::Ed25519).map_err(|e| anyhow::anyhow!("failed to generate SFTP host key: {e}"))?
-    };
-    let pem = key.to_openssh(russh::keys::ssh_key::LineEnding::LF).map_err(|e| anyhow::anyhow!("failed to encode SFTP host key: {e}"))?;
+    let key = PrivateKey::generate_ed25519();
+    let pem = key.to_openssh("open-web-server-sftp").map_err(|e| anyhow::anyhow!("failed to encode SFTP host key: {e}"))?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -153,117 +155,54 @@ fn load_or_create_host_key(path: &Path) -> anyhow::Result<PrivateKey> {
     Ok(key)
 }
 
-async fn run(
-    bind_addr: String,
-    root: PathBuf,
-    authorized_keys: Vec<PublicKey>,
-    allow_password: bool,
-    password: Option<String>,
-) -> anyhow::Result<()> {
-    // `safe_rng()`の返り値(`impl CryptoRng`)は`Send`ではないため、
-    // `.await`をまたいで生かしたままにするとこの`async fn`全体が
-    // `Send`でなくなり`tokio::spawn`できなくなる。ブロックへ閉じ込めて
-    // 鍵生成が終わった時点で確実にdropさせる。
-    let keypair = load_or_create_host_key(&host_key_path())?;
-
-    let config = russh::server::Config {
-        auth_rejection_time: std::time::Duration::from_secs(1),
-        keys: vec![keypair],
-        ..Default::default()
-    };
-
-    let mut server = SftpAppServer {
-        root: Arc::new(root.clone()),
-        authorized_keys: Arc::new(authorized_keys),
-        allow_password,
-        password: Arc::new(password),
-    };
-
-    tracing::info!(%bind_addr, root = %root.display(), "open-web-server embedded SFTP server listening");
-    server.run_on_address(Arc::new(config), bind_addr.as_str()).await?;
-    Ok(())
+fn run(listener: TcpListener, config: server::Config, app: SftpApp) {
+    let active = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            tracing::warn!("too many SFTP connections; dropping one");
+            continue;
+        }
+        let peer = stream.peer_addr().ok();
+        let (config, mut app, active) = (config.clone(), app.clone(), active.clone());
+        std::thread::spawn(move || {
+            match server::serve(&config, stream, &mut app) {
+                Ok(user) => tracing::debug!(?peer, ?user, "SFTP connection closed"),
+                Err(e) => tracing::debug!(?peer, error = %e, "SFTP connection ended with error"),
+            }
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
 }
 
 #[derive(Clone)]
-struct SftpAppServer {
-    root: Arc<PathBuf>,
-    authorized_keys: Arc<Vec<PublicKey>>,
+struct SftpApp {
+    root: PathBuf,
+    authorized_keys: Arc<Vec<AuthKey>>,
     allow_password: bool,
     password: Arc<Option<String>>,
 }
 
-impl russh::server::Server for SftpAppServer {
-    type Handler = SshSession;
+impl server::Handler for SftpApp {
+    fn auth_publickey(&mut self, _user: &str, key: &AuthKey) -> bool {
+        self.authorized_keys.iter().any(|allowed| allowed == key)
+    }
 
-    fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> SshSession {
-        SshSession {
-            root: self.root.clone(),
-            authorized_keys: self.authorized_keys.clone(),
-            allow_password: self.allow_password,
-            password: self.password.clone(),
+    fn auth_password(&mut self, _user: &str, provided: &str) -> bool {
+        self.allow_password && matches!(self.password.as_ref(), Some(expected) if subtle_eq(expected.as_bytes(), provided.as_bytes()))
+    }
+
+    fn subsystem(&mut self, _user: &str, name: &str) -> Option<Box<dyn Subsystem>> {
+        if name != "sftp" {
+            return None;
         }
-    }
-}
-
-struct SshSession {
-    root: Arc<PathBuf>,
-    authorized_keys: Arc<Vec<PublicKey>>,
-    allow_password: bool,
-    password: Arc<Option<String>>,
-}
-
-// **2026-08-25更新**: `russh` 0.63でHandlerトレイトのメソッドが
-// `async fn`から`fn(...) -> impl Future<Output = ...> + Send`
-// (RPITIT)へ変わったため、`#[async_trait::async_trait]`マクロは
-// 使わない(そのままではシグネチャが一致しない)。
-impl Handler for SshSession {
-    type Error = russh::Error;
-
-    fn auth_publickey(&mut self, _user: &str, key: russh::server::VerifiedPublicKey<'_>) -> impl std::future::Future<Output = Result<Auth, Self::Error>> + Send {
-        let accept = self.authorized_keys.iter().any(|allowed| allowed == key.public_key);
-        async move { Ok(if accept { Auth::Accept } else { Auth::Reject { proceed_with_methods: None, partial_success: false } }) }
-    }
-
-    fn auth_password(&mut self, _user: &str, provided: &str) -> impl std::future::Future<Output = Result<Auth, Self::Error>> + Send {
-        let result = if !self.allow_password {
-            Auth::Reject { proceed_with_methods: None, partial_success: false }
-        } else {
-            match self.password.as_ref() {
-                Some(expected) if subtle_eq(expected.as_bytes(), provided.as_bytes()) => Auth::Accept,
-                _ => Auth::Reject { proceed_with_methods: None, partial_success: false },
+        match SftpServer::new(&self.root) {
+            Ok(s) => Some(Box::new(s)),
+            Err(e) => {
+                tracing::error!(error = %e, "SFTP root is not available");
+                None
             }
-        };
-        async move { Ok(result) }
-    }
-
-    // **正直な開示(2026-08-25)**: `channel_open_session`のシグネチャが
-    // `Result<bool, Error>`(受理/拒否をboolで返す)から`reply:
-    // ChannelOpenHandle`を明示的に`accept()`/`reject(reason)`する形へ
-    // 変わった(`reply`をdropしただけでも自動的に拒否されるという
-    // 挙動は、旧来「boolでfalseを返し忘れる」タイプの潜在バグを構造的に
-    // 防ぐ設計改善——今回のAPI変更は単なる型の付け替えではなく、
-    // 「うっかり受理し忘れて無言で拒否されるべきところを誤って通して
-    // しまう」事故を防ぐ安全側の変更だと判断した)。挙動自体
-    // (常にSFTPサブシステム用のチャネルとして受理する)は変えていない。
-    fn channel_open_session(&mut self, channel: Channel<Msg>, reply: ChannelOpenHandle, _session: &mut Session) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        let root = self.root.as_ref().clone();
-        async move {
-            reply.accept().await;
-            let handler = SftpSubsystem::new(root);
-            let stream = channel.into_stream();
-            tokio::spawn(async move {
-                russh_sftp::server::run(stream, handler).await;
-            });
-            Ok(())
-        }
-    }
-
-    fn subsystem_request(&mut self, channel_id: ChannelId, name: &str, session: &mut Session) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        let is_sftp = name == "sftp";
-        let result = if is_sftp { session.channel_success(channel_id) } else { session.channel_failure(channel_id) };
-        async move {
-            result?;
-            Ok(())
         }
     }
 }
@@ -281,302 +220,11 @@ fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// SFTPサブシステムのファイルシステム操作実装。すべてのパスは`root`配下に
-/// 限定する(`resolve_within_root`、`static_files.rs`と同じcanonicalize +
-/// starts_with方針)。
-struct SftpSubsystem {
-    root: PathBuf,
-    version: Option<u32>,
-    handles: Mutex<HashMap<String, PathBuf>>,
-    /// `readdir`を読み切ったディレクトリハンドルの集合(`readdir`のdoc
-    /// comment参照)。
-    exhausted_dirs: Mutex<std::collections::HashSet<String>>,
-    next_handle: Mutex<u64>,
-}
-
-impl SftpSubsystem {
-    fn new(root: PathBuf) -> Self {
-        Self {
-            root,
-            version: None,
-            handles: Mutex::new(HashMap::new()),
-            exhausted_dirs: Mutex::new(std::collections::HashSet::new()),
-            next_handle: Mutex::new(0),
-        }
-    }
-
-    /// リクエストされた相対パス(SFTPプロトコル上のパス、`/`区切り)を、
-    /// `root`配下に閉じ込めた実ファイルシステムパスへ解決する。
-    /// パストラバーサル(`..`・絶対パスでのroot外指定)は拒否する。
-    fn resolve_within_root(&self, requested: &str) -> Result<PathBuf, StatusCode> {
-        let trimmed = requested.trim_start_matches('/');
-        let candidate = if trimmed.is_empty() {
-            self.root.clone()
-        } else {
-            self.root.join(trimmed)
-        };
-
-        // まだ存在しないファイル(アップロード先の新規ファイル等)向けに、
-        // 親ディレクトリの正規化で判定する。
-        let check_target = if candidate.exists() { candidate.clone() } else {
-            match candidate.parent() {
-                Some(parent) if parent.exists() => parent.to_path_buf(),
-                _ => return Err(StatusCode::NoSuchFile),
-            }
-        };
-
-        let canonical_root = self.root.canonicalize().map_err(|_| StatusCode::Failure)?;
-        let canonical_check = check_target.canonicalize().map_err(|_| StatusCode::NoSuchFile)?;
-        if !canonical_check.starts_with(&canonical_root) {
-            tracing::warn!(requested, "SFTP path traversal attempt rejected");
-            return Err(StatusCode::PermissionDenied);
-        }
-
-        Ok(candidate)
-    }
-}
-
-fn file_attributes_for(path: &Path) -> FileAttributes {
-    let mut attrs = FileAttributes::default();
-    if let Ok(meta) = std::fs::metadata(path) {
-        attrs.size = Some(meta.len());
-        attrs.set_dir(meta.is_dir());
-        attrs.permissions = Some(if meta.is_dir() { 0o040755 } else { 0o100644 });
-    }
-    attrs
-}
-
-/// SFTPのsetstatで受けた属性(サイズ・権限・更新日時)をファイルへ反映する。
-/// 権限はUnixのみ(下位12ビット)。
-fn apply_attributes(path: &Path, attrs: &FileAttributes) -> Result<(), StatusCode> {
-    if let Some(size) = attrs.size {
-        if path.is_file() {
-            let f = std::fs::OpenOptions::new().write(true).open(path).map_err(|_| StatusCode::PermissionDenied)?;
-            f.set_len(size).map_err(|_| StatusCode::Failure)?;
-        }
-    }
-    #[cfg(unix)]
-    if let Some(mode) = attrs.permissions {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777)).map_err(|_| StatusCode::Failure)?;
-    }
-    if let Some(mtime) = attrs.mtime {
-        if path.is_file() {
-            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(mtime));
-            let f = std::fs::OpenOptions::new().write(true).open(path).map_err(|_| StatusCode::PermissionDenied)?;
-            f.set_modified(t).map_err(|_| StatusCode::Failure)?;
-        }
-    }
-    Ok(())
-}
-
-impl russh_sftp::server::Handler for SftpSubsystem {
-    type Error = StatusCode;
-
-    fn unimplemented(&self) -> Self::Error {
-        StatusCode::OpUnsupported
-    }
-
-    async fn init(&mut self, version: u32, _extensions: HashMap<String, String>) -> Result<Version, Self::Error> {
-        self.version = Some(version);
-        Ok(Version::new())
-    }
-
-    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-        let resolved = self.resolve_within_root(&path)?;
-        if !resolved.is_dir() {
-            return Err(StatusCode::NoSuchFile);
-        }
-        let mut counter = self.next_handle.lock().await;
-        *counter += 1;
-        let handle_id = format!("dir-{}", *counter);
-        self.handles.lock().await.insert(handle_id.clone(), resolved);
-        Ok(Handle { id, handle: handle_id.into() })
-    }
-
-    async fn readdir(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle) -> Result<Name, Self::Error> {
-        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        // SFTPプロトコルは「1回目のreaddirで全件返す→2回目の呼び出しで
-        // Eofを返して終端」という往復を期待する(クライアント側は空リストを
-        // 受け取るまで呼び続ける)。ハンドル自体は`close`まで生かしたまま、
-        // 「読み切ったかどうか」を別集合で管理する(ハンドルを早期に消すと
-        // 2回目の呼び出しが `Failure` になり、実クライアント実装が
-        // エラー扱いしてしまうバグを避けるため)。
-        if self.exhausted_dirs.lock().await.contains(&handle) {
-            return Err(StatusCode::Eof);
-        }
-
-        let handles = self.handles.lock().await;
-        let Some(dir) = handles.get(&handle) else {
-            return Err(StatusCode::Failure);
-        };
-        let dir = dir.clone();
-        drop(handles);
-
-        let entries = std::fs::read_dir(&dir).map_err(|_| StatusCode::Failure)?;
-        let mut files = Vec::new();
-        for entry in entries.flatten() {
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            let attrs = file_attributes_for(&entry.path());
-            files.push(russh_sftp::protocol::File { filename: file_name.clone(), longname: file_name, attrs });
-        }
-        self.exhausted_dirs.lock().await.insert(handle);
-        Ok(Name { id, files })
-    }
-
-    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        let resolved = self.resolve_within_root(&path)?;
-        let canonical_root = self.root.canonicalize().map_err(|_| StatusCode::Failure)?;
-        let display = if resolved == self.root {
-            "/".to_string()
-        } else {
-            let rel = resolved
-                .strip_prefix(&canonical_root)
-                .or_else(|_| resolved.strip_prefix(&self.root))
-                .unwrap_or(&resolved);
-            format!("/{}", rel.to_string_lossy().replace('\\', "/"))
-        };
-        Ok(Name {
-            id,
-            files: vec![russh_sftp::protocol::File { filename: display.clone(), longname: display, attrs: FileAttributes::default() }],
-        })
-    }
-
-    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        self.stat(id, path).await
-    }
-
-    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let resolved = self.resolve_within_root(&path)?;
-        if !resolved.exists() {
-            return Err(StatusCode::NoSuchFile);
-        }
-        Ok(Attrs { id, attrs: file_attributes_for(&resolved) })
-    }
-
-    async fn open(&mut self, id: u32, filename: String, pflags: OpenFlags, _attrs: FileAttributes) -> Result<Handle, Self::Error> {
-        let resolved = self.resolve_within_root(&filename)?;
-        if pflags.contains(OpenFlags::WRITE) {
-            // アップロード用: root配下であることは`resolve_within_root`で確認済み。
-        } else if !resolved.exists() {
-            return Err(StatusCode::NoSuchFile);
-        }
-        let mut counter = self.next_handle.lock().await;
-        *counter += 1;
-        let handle_id = format!("file-{}", *counter);
-        self.handles.lock().await.insert(handle_id.clone(), resolved);
-        Ok(Handle { id, handle: handle_id.into() })
-    }
-
-    async fn read(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle, offset: u64, len: u32) -> Result<Data, Self::Error> {
-        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        let handles = self.handles.lock().await;
-        let Some(path) = handles.get(&handle) else {
-            return Err(StatusCode::Failure);
-        };
-        let path = path.clone();
-        drop(handles);
-
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(&path).map_err(|_| StatusCode::Failure)?;
-        file.seek(SeekFrom::Start(offset)).map_err(|_| StatusCode::Failure)?;
-        let mut buf = vec![0u8; len as usize];
-        let read_bytes = file.read(&mut buf).map_err(|_| StatusCode::Failure)?;
-        if read_bytes == 0 {
-            return Err(StatusCode::Eof);
-        }
-        buf.truncate(read_bytes);
-        Ok(Data { id, data: buf })
-    }
-
-    async fn write(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle, offset: u64, data: Vec<u8>) -> Result<Status, Self::Error> {
-        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        let handles = self.handles.lock().await;
-        let Some(path) = handles.get(&handle) else {
-            return Err(StatusCode::Failure);
-        };
-        let path = path.clone();
-        drop(handles);
-
-        use std::io::{Seek, SeekFrom, Write};
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(&path)
-            .map_err(|_| StatusCode::Failure)?;
-        file.seek(SeekFrom::Start(offset)).map_err(|_| StatusCode::Failure)?;
-        file.write_all(&data).map_err(|_| StatusCode::Failure)?;
-        Ok(Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() })
-    }
-
-    async fn close(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle) -> Result<Status, Self::Error> {
-        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        self.handles.lock().await.remove(&handle);
-        self.exhausted_dirs.lock().await.remove(&handle);
-        Ok(Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() })
-    }
-
-    /// 名前変更。WinSCP/FileZilla等は「一時名でアップロード→改名」を行うため必須。
-    /// 移動元・移動先の両方をルート配下に閉じ込める。既存の移動先は上書きしない(SFTP v3の規定)。
-    async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<Status, Self::Error> {
-        let from = self.resolve_within_root(&oldpath)?;
-        let to = self.resolve_within_root(&newpath)?;
-        if !from.exists() {
-            return Err(StatusCode::NoSuchFile);
-        }
-        if to.exists() {
-            return Err(StatusCode::Failure);
-        }
-        std::fs::rename(&from, &to).map_err(|_| StatusCode::Failure)?;
-        Ok(Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() })
-    }
-
-    async fn fstat(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle) -> Result<Attrs, Self::Error> {
-        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        let path = self.handles.lock().await.get(&handle).cloned().ok_or(StatusCode::NoSuchFile)?;
-        Ok(Attrs { id, attrs: file_attributes_for(&path) })
-    }
-
-    /// 属性の変更(権限・更新日時)。アップロード後に多くのクライアントが送ってくる。
-    ///     /// ルート内であることを確認した上で、サイズ・権限(Unix)・更新日時を反映する。
-    async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, Self::Error> {
-        let resolved = self.resolve_within_root(&path)?;
-        if !resolved.exists() {
-            return Err(StatusCode::NoSuchFile);
-        }
-        apply_attributes(&resolved, &attrs)?;
-        Ok(Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() })
-    }
-
-    async fn fsetstat(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle, attrs: FileAttributes) -> Result<Status, Self::Error> {
-        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        let path = self.handles.lock().await.get(&handle).cloned().ok_or(StatusCode::NoSuchFile)?;
-        apply_attributes(&path, &attrs)?;
-        Ok(Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() })
-    }
-
-    async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
-        let resolved = self.resolve_within_root(&filename)?;
-        std::fs::remove_file(&resolved).map_err(|_| StatusCode::Failure)?;
-        Ok(Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() })
-    }
-
-    async fn mkdir(&mut self, id: u32, path: String, _attrs: FileAttributes) -> Result<Status, Self::Error> {
-        let resolved = self.resolve_within_root(&path)?;
-        std::fs::create_dir(&resolved).map_err(|_| StatusCode::Failure)?;
-        Ok(Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() })
-    }
-
-    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-        let resolved = self.resolve_within_root(&path)?;
-        std::fs::remove_dir(&resolved).map_err(|_| StatusCode::Failure)?;
-        Ok(Status { id, status_code: StatusCode::Ok, error_message: "ok".into(), language_tag: "en".into() })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstd_ssh::client::{self, KnownHostsHandler};
+    use rstd_ssh::KnownHosts;
 
     #[test]
     fn subtle_eq_matches_equal_and_rejects_different() {
@@ -591,118 +239,67 @@ mod tests {
         spawn_if_configured();
     }
 
-    #[tokio::test]
-    async fn resolve_within_root_rejects_parent_traversal() {
+    #[test]
+    fn resolve_within_root_rejects_parent_traversal() {
         let tmp = std::env::temp_dir().join(format!("owsftp-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let root = tmp.canonicalize().unwrap();
-        let sub = SftpSubsystem::new(root.clone());
-
-        // root配下の通常パスは許可される。
+        let sub = SftpServer::new(&root).unwrap();
         std::fs::write(root.join("ok.txt"), b"hello").unwrap();
-        assert!(sub.resolve_within_root("ok.txt").is_ok());
-
-        // `..`によるroot外への脱出は拒否される。
+        assert!(sub.resolve("ok.txt").is_ok());
         let escape_target = root.parent().unwrap().join("owsftp-escape-marker.txt");
         std::fs::write(&escape_target, b"leak").unwrap();
-        let result = sub.resolve_within_root("../owsftp-escape-marker.txt");
-        assert!(result.is_err(), "path traversal outside SFTP root must be rejected");
-
+        assert!(sub.resolve("../owsftp-escape-marker.txt").is_err(), "path traversal outside SFTP root must be rejected");
         let _ = std::fs::remove_file(&escape_target);
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// クライアント側の`check_server_key`を「テストなので何でも信頼する」に
-    /// する最小ハンドラ(本番コードはこれを一切使わない、`main.rs`の
-    /// `AcceptAnyCert`と同じ位置づけ)。**2026-08-25更新**: `russh`
-    /// 0.63で`check_server_key`の引数が`&PublicKey`→
-    /// `&PublicKeyOrCertificate`へ、返り値が`async fn`→`impl
-    /// Future<...> + Send`へ変わった(open-english側`vps_agent.rs`の
-    /// 同種の修正と同じパターン)。
-    struct AcceptAnyServerKey;
-    impl russh::client::Handler for AcceptAnyServerKey {
-        type Error = russh::Error;
-
-        fn check_server_key(&mut self, _server_public_key: &russh::keys::PublicKeyOrCertificate) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
-            async { Ok(true) }
-        }
+    #[test]
+    fn authorized_keys_lines_are_parsed_and_bad_lines_skipped() {
+        let tmp = std::env::temp_dir().join(format!("owsftp-ak-{}", uuid::Uuid::new_v4()));
+        let k = PrivateKey::generate_ed25519();
+        std::fs::write(&tmp, format!("# c\n{} me@host\nnot-a-key\n\n", k.public_openssh())).unwrap();
+        let keys = load_authorized_keys(&tmp).unwrap();
+        assert_eq!(keys, vec![AuthKey::from_openssh(&k.public_openssh()).unwrap()]);
+        let _ = std::fs::remove_file(&tmp);
     }
 
-    /// エンドツーエンド検証: 実SSH/SFTPクライアント(`russh` + `russh-sftp`の
-    /// クライアントAPI)が、実TCPループバック上でこのモジュールの
-    /// `SshSession`/`SftpSubsystem`サーバーへ接続し、公開鍵認証→
-    /// ディレクトリ作成→ファイルアップロード→一覧取得→ダウンロード→
-    /// 削除まで一気通貫で成功することを実証する(型チェックのみでの
-    /// 完了報告はしない、既存の運用ルールに従う)。
-    #[tokio::test]
-    async fn real_sftp_client_roundtrip_over_loopback() {
+    /// エンドツーエンド: rstd-ssh のクライアントが実TCPループバック上でこのモジュールの
+    /// サーバーへ接続し、公開鍵認証→mkdir→アップロード→一覧→ダウンロード→削除まで通す。
+    #[test]
+    fn real_sftp_client_roundtrip_over_loopback() {
         let tmp_root = std::env::temp_dir().join(format!("owsftp-e2e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_root).unwrap();
         let root = tmp_root.canonicalize().unwrap();
-
-        // クライアント側の鍵ペアを生成し、サーバーの許可鍵リストへ直接
-        // 登録する(authorized_keysファイルのパース自体は
-        // `load_authorized_keys`の別テストで既に検証済みのため、ここでは
-        // 認証成功後のSFTP往復そのものに焦点を当てる)。
-        let mut rng = russh::keys::key::safe_rng();
-        let client_keypair = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("ed25519 keygen should succeed");
-        let client_public_key = client_keypair.public_key().clone();
-
-        let host_keypair = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("ed25519 keygen should succeed");
-        let config = std::sync::Arc::new(russh::server::Config {
-            auth_rejection_time: std::time::Duration::from_millis(50),
-            keys: vec![host_keypair],
-            ..Default::default()
-        });
-
-        let mut app_server = SftpAppServer {
-            root: Arc::new(root.clone()),
-            authorized_keys: Arc::new(vec![client_public_key]),
+        let client_key = PrivateKey::generate_ed25519();
+        let host_key = PrivateKey::generate_ed25519();
+        let host_pub = host_key.public_key().to_openssh();
+        let app = SftpApp {
+            root: root.clone(),
+            authorized_keys: Arc::new(vec![AuthKey::from_openssh(&client_key.public_openssh()).unwrap()]),
             allow_password: false,
             password: Arc::new(None),
         };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = server::Config::new(host_key);
+        config.auth_rejection_time = std::time::Duration::from_millis(50);
+        std::thread::spawn(move || run(listener, config, app));
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            use russh::server::Server as _;
-            let _ = app_server.run_on_socket(config, &listener).await;
-        });
-
-        // クライアント接続・公開鍵認証。
-        let client_config = std::sync::Arc::new(russh::client::Config::default());
-        let mut handle = russh::client::connect(client_config, addr, AcceptAnyServerKey)
-            .await
-            .expect("SSH client should connect to the loopback SFTP server");
-        let auth_result = handle
-            .authenticate_publickey("sftp-e2e-test-user", PrivateKeyWithHashAlg::new(Arc::new(client_keypair), None))
-            .await
-            .expect("publickey auth request should not error");
-        assert!(matches!(auth_result, russh::client::AuthResult::Success), "server should accept the authorized client public key");
-
-        // SFTPサブシステムを開き、クライアントセッションを確立する。
-        let channel = handle.channel_open_session().await.unwrap();
-        channel.request_subsystem(true, "sftp").await.unwrap();
-        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
-            .await
-            .expect("SFTP protocol handshake should succeed");
-
-        // ディレクトリ作成→アップロード→一覧取得→ダウンロード→削除、の往復。
-        sftp.create_dir("uploads").await.expect("mkdir should succeed");
-
+        let kh = KnownHosts::parse(&format!("[127.0.0.1]:{port} {host_pub}\n"));
+        let mut h = client::connect(Arc::new(client::Config::default()), ("127.0.0.1", port), KnownHostsHandler::new("127.0.0.1", port, kh)).unwrap();
+        assert!(h.authenticate_publickey("sftp-e2e-test-user", &client_key).unwrap());
+        let mut ch = h.channel_open_session().unwrap();
+        ch.request_subsystem(true, "sftp").unwrap();
+        let mut sftp = rstd_ssh::sftp::SftpSession::new(ch).unwrap();
+        sftp.create_dir("uploads").unwrap();
         let payload = b"open-web-server embedded SFTP roundtrip test payload".to_vec();
-        sftp.write("uploads/roundtrip.txt", &payload).await.expect("upload (write) should succeed");
-
-        let listing = sftp.read_dir("uploads").await.expect("readdir should succeed");
-        let names: Vec<String> = listing.map(|entry| entry.file_name()).collect();
-        assert!(names.contains(&"roundtrip.txt".to_string()), "uploaded file should be visible in directory listing: {names:?}");
-
-        let downloaded = sftp.read("uploads/roundtrip.txt").await.expect("download (read) should succeed");
-        assert_eq!(downloaded, payload, "downloaded content must match what was uploaded");
-
-        sftp.remove_file("uploads/roundtrip.txt").await.expect("remove should succeed");
-        assert!(!root.join("uploads/roundtrip.txt").exists(), "file must be actually gone from disk after remove");
-
+        sftp.write("uploads/roundtrip.txt", &payload).unwrap();
+        let names: Vec<String> = sftp.read_dir("uploads").unwrap().into_iter().map(|e| e.file_name).collect();
+        assert!(names.contains(&"roundtrip.txt".to_string()), "{names:?}");
+        assert_eq!(sftp.read("uploads/roundtrip.txt").unwrap(), payload);
+        sftp.remove_file("uploads/roundtrip.txt").unwrap();
+        assert!(!root.join("uploads/roundtrip.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
