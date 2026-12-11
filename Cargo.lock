@@ -1796,9 +1796,9 @@ name = "open-web-server-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "rstd-thiserror",
  "serde",
  "serde_json",
- "thiserror",
  "uuid",
 ]
 
@@ -1806,7 +1806,6 @@ dependencies = [
 name = "open-web-server-gateway"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "bytes",
  "chrono",
@@ -1829,20 +1828,21 @@ dependencies = [
  "opentelemetry-stdout",
  "opentelemetry_sdk",
  "qrcode",
- "rand 0.10.3",
  "rcgen",
  "regex",
  "reqwest",
  "ring",
  "rjson",
+ "rstd-anyhow",
+ "rstd-rand",
  "rstd-ssh",
+ "rstd-thiserror",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
  "sonic-rs",
  "sqlx",
- "thiserror",
  "tokio",
  "tokio-rustls",
  "toml",
@@ -1865,7 +1865,6 @@ dependencies = [
 name = "open-web-server-ledger"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "bytes",
  "chrono",
@@ -1876,12 +1875,13 @@ dependencies = [
  "open-web-server-wire",
  "open_raid_z_core",
  "reqwest",
+ "rstd-anyhow",
+ "rstd-thiserror",
  "serde",
  "serde_json",
  "sha2",
  "sonic-rs",
  "sqlx",
- "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1894,7 +1894,6 @@ version = "0.1.0"
 dependencies = [
  "aggligator",
  "aggligator-transport-tcp",
- "anyhow",
  "bytes",
  "chacha20poly1305",
  "chrono",
@@ -1903,9 +1902,10 @@ dependencies = [
  "hmac",
  "open-web-server-core",
  "quinn",
- "rand 0.10.3",
  "rcgen",
  "rs-smarttcp",
+ "rstd-anyhow",
+ "rstd-rand",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
@@ -2521,20 +2521,33 @@ version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "open_raid_z_core",
- "rand 0.10.3",
  "rcgen",
+ "rstd-rand",
  "zfs_accel_hlsl",
 ]
 
 [[package]]
+name = "rstd-anyhow"
+version = "0.1.0"
+source = "git+https://github.com/aon-co-jp/RStd#edf59c0632824db3fc79d29851bb1b4ac2883c7d"
+
+[[package]]
 name = "rstd-crypto"
 version = "0.1.0"
-source = "git+https://github.com/aon-co-jp/RStd#b19cbce3dfdff34193fb566a51e2e774baffbb55"
+source = "git+https://github.com/aon-co-jp/RStd#edf59c0632824db3fc79d29851bb1b4ac2883c7d"
+
+[[package]]
+name = "rstd-rand"
+version = "0.1.0"
+source = "git+https://github.com/aon-co-jp/RStd#edf59c0632824db3fc79d29851bb1b4ac2883c7d"
+dependencies = [
+ "rstd-crypto",
+]
 
 [[package]]
 name = "rstd-ssh"
 version = "0.1.0"
-source = "git+https://github.com/aon-co-jp/RStd#b19cbce3dfdff34193fb566a51e2e774baffbb55"
+source = "git+https://github.com/aon-co-jp/RStd#edf59c0632824db3fc79d29851bb1b4ac2883c7d"
 dependencies = [
  "rstd-crypto",
 ]
@@ -2542,7 +2555,7 @@ dependencies = [
 [[package]]
 name = "rstd-thiserror"
 version = "0.1.0"
-source = "git+https://github.com/aon-co-jp/RStd#b19cbce3dfdff34193fb566a51e2e774baffbb55"
+source = "git+https://github.com/aon-co-jp/RStd#edf59c0632824db3fc79d29851bb1b4ac2883c7d"
 
 [[package]]
 name = "rustc-hash"
