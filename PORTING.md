@@ -1253,3 +1253,17 @@ The real-process E2E (start, forward, 503 limit, crash recovery) is done. Detail
 - Measured: the 7 SFTP lib tests (including a loopback round trip with the rstd-ssh client) and the real-binary e2e test (allowed and refused keys, right and wrong password, 1 MB round trip, rename, setstat size and mtime, escapes refused, host key unchanged after restart) pass. russh no longer appears in `cargo tree -e normal`.
 - Production (VPS) was not swapped (per the parent session's instruction).
 - Research and adopt/reject notes: RStd PORTING.md, "Research log 2026-12-11: SSH server side".
+
+## VersionLessAPI migration / 移行手順
+
+### 日本語
+1. 変更対象と現行利用者を調査し、追加項目の互換性を検査します。
+2. 任意フィールド・別名・新しい操作を先に追加し、既存の呼び出しを保ちます。
+3. テストとスキーマ互換性検査を実施し、非推奨項目の利用状況を計測します。
+4. 利用ゼロと移行手順を確認した後に限り、削除を別変更として提案します。
+
+### English
+1. Identify affected contracts and consumers, then check compatibility for proposed additions.
+2. Add optional fields, aliases or operations first while preserving existing callers.
+3. Run tests and schema compatibility checks, and measure use of deprecated contracts.
+4. Propose removal separately, only after confirming zero usage and a documented migration path.
