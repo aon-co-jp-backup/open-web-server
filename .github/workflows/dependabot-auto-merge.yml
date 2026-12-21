@@ -1,0 +1,16 @@
+name: dependabot-auto-merge
+# Patch and minor updates from Dependabot merge themselves once required checks pass. Major updates stay for review. / パッチと軽微な更新は検査合格後に自動マージ、大きな更新は人が確認します。
+on: pull_request
+permissions: { contents: write, pull-requests: write }
+jobs:
+  auto-merge:
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@v2
+      - if: steps.meta.outputs.update-type != 'version-update:semver-major'
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,21 @@
+# Automatic dependency maintenance / 依存関係の自動保守
+# Security updates open pull requests as soon as an advisory is published; routine updates are grouped weekly.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directories: ["/", "/*"]
+    schedule: { interval: "weekly" }
+    open-pull-requests-limit: 5
+    groups:
+      rust-minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: "npm"
+    directories: ["/", "/*"]
+    schedule: { interval: "weekly" }
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule: { interval: "weekly" }
